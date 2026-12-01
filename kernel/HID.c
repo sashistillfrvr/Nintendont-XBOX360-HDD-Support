@@ -26,6 +26,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "HID_controllers.h"
 
 #include <stdlib.h>
+#include "string.h"
 #include "ff_utf8.h"
 
 #ifndef DEBUG_HID
@@ -46,6 +47,9 @@ static u8 *kb_input = (u8*)0x13026C60;
 static const u8 ss_led_pattern[8] = {0x0, 0x02, 0x04, 0x08, 0x10, 0x12, 0x14, 0x18};
 
 static s32 HIDHandle = -1;
+static s32 VENHandle = -1;
+static u32 VENHandleOwned = 0;
+static u32 ControllerOnVen = 0;
 static u32 PS3LedSet = 0;
 static u32 XBOX360LedSet = 0;
 static u32 ControllerID  = 0;
@@ -107,6 +111,7 @@ static s32 hidqueue = -1;
 static vu32 hidread = 0, keyboardread = 0, hidchange = 0, hidattach = 0, hidattached = 0, hidwaittimer = 0;
 static u32 HIDAlarm();
 static s32 HIDInterruptMessage(u32 isKBreq, u8 *Data, u32 Length, u32 Endpoint, s32 asyncqueue, struct ipcmessage *asyncmsg);
+static s32 HIDInterruptBulkMessage(u8 *Data, u32 Length, u32 Endpoint, s32 asyncqueue, struct ipcmessage *asyncmsg);
 static s32 HIDControlMessage(u32 isKBreq, u8 *Data, u32 Length, u32 RequestType, u32 Request, u32 Value, s32 asyncqueue, struct ipcmessage *asyncmsg);
 extern char __hid_stack_addr, __hid_stack_size;
 
@@ -115,16 +120,73 @@ extern char __hid_stack_addr, __hid_stack_size;
 #define HID_CFG_SIZE HID_STATUS+8
 #define HID_CFG_FILE 0x13003460
 
-// USB_HID: 1 = HID devices, 0 = VEN devices (XBOX360)
-#define USB_HID 0
+// Loader resumes + configures the Xbox 360 pad and hands its device id over,
+// exactly like the USB HDD does (PPC 0x932C2200). Nothing else about the pad
+// crosses over: the loader must not write here while it is still running, that
+// region is live memory on its side.
+#define XBOX_HANDOFF 0x132C2200
+
+typedef struct
+{
+	u32 valid;
+	s32 device_id;
+	u32 ep_in;
+	u32 ep_out;
+	u32 max_packet;
+} xbox360_handoff_data;
+
+static s32 HIDIoctlHandle(void)
+{
+	return ControllerOnVen ? VENHandle : HIDHandle;
+}
+
+static int IsXbox360(u16 vid, u16 pid)
+{
+	return (vid == 0x045e && pid == 0x028e);
+}
+
+static xbox360_handoff_data *XboxHandoff(void)
+{
+	sync_before_read((void*)XBOX_HANDOFF, 0x20);
+	return (xbox360_handoff_data*)XBOX_HANDOFF;
+}
+
+void HIDRebindVen(void)
+{
+	// ponytail: only ever grab the fd. GetDeviceChange/AttachFinish here
+	// re-attaches every ven device to this handle, which resets the HDD
+	// mid-handoff and hangs f_mount. The loader does all enumeration.
+	if (VENHandleOwned && VENHandle >= 0)
+		IOS_Close(VENHandle);
+	VENHandle = USB_GetVenFd();
+	if (VENHandle >= 0)
+		VENHandleOwned = 0;
+	else
+	{
+		VENHandle = IOS_Open("/dev/usb/ven", 0);
+		VENHandleOwned = (VENHandle >= 0);
+	}
+}
+
+void HIDStartXbox360(void)
+{
+	HIDRebindVen();
+	if (VENHandle < 0 || !XboxHandoff()->valid)
+		return;
+
+	ControllerID = 0;
+	HIDOpen(0);
+	if (ControllerOnVen)
+		hidattached = 1;
+}
 
 void HIDInit( void )
 {
-	if (USB_HID)
-		HIDHandle = IOS_Open("/dev/usb/hid", 0 );
-	else
-		HIDHandle = IOS_Open("/dev/usb/ven", 0 ); // XBOX360 controller is not listed as HID
-	if(HIDHandle < 0) return; //should never happen
+	// HID pads stay on /dev/usb/hid. Xbox 360 is XInput on /dev/usb/ven,
+	// same node as the USB HDD — do not open ven here (loader mounts FAT
+	// first and publishes the ven device list).
+	HIDHandle = IOS_Open("/dev/usb/hid", 0);
+	if(HIDHandle < 0) return;
 
 	ps3buf = (u8*)malloca( 64, 32 );
 	gcbuf = (u8*)malloca( 32,32 );
@@ -142,7 +204,12 @@ void HIDInit( void )
 	hidattached = 0;
 	hidwaittimer = 0;
 	memset32(AttachedDevices, 0, sizeof(usb_device_entry)*32);
-	IOS_IoctlAsync(HIDHandle, GetDeviceChange, NULL, 0, AttachedDevices, 0x180, hidqueue, hidchangemsg);
+	// Runs long before the loader fills it in, so a stale "valid" from a
+	// previous launch cannot make us poke a dead device id.
+	memset32((void*)XBOX_HANDOFF, 0, 0x20);
+	sync_after_write((void*)XBOX_HANDOFF, 0x20);
+	if (HIDHandle >= 0)
+		IOS_IoctlAsync(HIDHandle, GetDeviceChange, NULL, 0, AttachedDevices, 0x180, hidqueue, hidchangemsg);
 
 	memset32((void*)HID_STATUS, 0, 0x20);
 	sync_after_write((void*)HID_STATUS, 0x20);
@@ -160,26 +227,60 @@ s32 HIDOpen( u32 LoaderRequest )
 	sync_after_write((void*)HID_STATUS, 0x20);
 	//BootStatusError(8, 1);
 	u32 HIDControllerConnected = 0, HIDKeyboardConnected = 0;
-
-	// length_heap from USBV5_GetDescriptors()
-	s32 length_heap;
-	if (USB_HID)
-		length_heap = 0x60; // HID
-	else
-		length_heap = 0xC0; // VEN
+	ControllerOnVen = 0;
 
 	s32 *io_buffer = (s32*)malloca(0x20, 32);
-	u8 *HIDHeap = (u8*)malloca(length_heap,32);
+	u8 *HIDHeap = (u8*)malloca(0xC0,32);
+	usb_device_entry *VenDevices = (usb_device_entry*)malloca(0x180, 32);
 	u32 i;
 	u32 DeviceVID = 0, DevicePID = 0;
+	int pass;
+	s32 devHandle = HIDHandle;
+	s32 length_heap = 0x60;
+	u32 descBase = 36;
+	usb_device_entry *devs = AttachedDevices;
+	int do_usb = 1;
+	for (pass = 0; pass < 2 && !HIDControllerConnected; pass++)
+	{
+		if (pass == 1)
+		{
+			// ponytail: no ven ioctls at all. The loader already resumed and
+			// configured the pad, so we inherit its device id and endpoints.
+			// Invalid handoff means no pad, including the whole menu phase.
+			xbox360_handoff_data *xd = XboxHandoff();
+			if (!xd->valid)
+				break;
+			do_usb = 0;
+			devHandle = -1;
+			length_heap = 0xC0;
+			descBase = 20;
+			memset32(VenDevices, 0, 0x180);
+			VenDevices[0].device_id = xd->device_id;
+			VenDevices[0].vid = 0x045e;
+			VenDevices[0].pid = 0x028e;
+			devs = VenDevices;
+		}
+		else
+		{
+			do_usb = 1;
+			devHandle = HIDHandle;
+			length_heap = 0x60;
+			descBase = 36;
+			devs = AttachedDevices;
+			if (devHandle < 0)
+				continue;
+		}
+
 	for(i = 0; i < 32; ++i)
 	{
-		if(AttachedDevices[i].vid != 0)
+		if(devs[i].vid != 0)
 		{
-			u32 DeviceID = AttachedDevices[i].device_id;
+			u32 DeviceID = devs[i].device_id;
 			if(DeviceID == ControllerID)
 			{
 				HIDControllerConnected = true;
+				if (pass == 1)
+					ControllerOnVen = 1;
 				continue;
 			}
 			if(DeviceID == KeyboardID)
@@ -187,16 +288,41 @@ s32 HIDOpen( u32 LoaderRequest )
 				HIDKeyboardConnected = true;
 				continue;
 			}
-			DeviceVID = AttachedDevices[i].vid;
-			DevicePID = AttachedDevices[i].pid;
+			DeviceVID = devs[i].vid;
+			DevicePID = devs[i].pid;
+
+			bool isXBOX = IsXbox360(DeviceVID, DevicePID);
+			if (isXBOX)
+			{
+				DeviceVID = 0x045e;
+				DevicePID = 0x028e;
+			}
+			if (pass == 1 && !isXBOX)
+				continue;
 
 			dbgprintf("HID:DeviceID:%u\r\n", DeviceID );
 			dbgprintf("HID:VID:%04X PID:%04X\r\n", DeviceVID, DevicePID );
 
+			u32 bInterfaceClass = 0;
+			u32 bInterfaceSubClass = 0;
+			u32 bInterfaceProtocol = 0;
+			u32 bEndpointAddress = 0;
+
+			if (!do_usb && isXBOX)
+			{
+				xbox360_handoff_data *xd = XboxHandoff();
+				bInterfaceClass = 0xFF;
+				bInterfaceProtocol = 1;
+				bEndpointAddress = xd->valid ? xd->ep_in : 0x81;
+				bEndpointAddressOut = xd->valid ? xd->ep_out : 1;
+				wMaxPacketSize = xd->valid ? xd->max_packet : 20;
+			}
+			else
+			{
 			memset32(io_buffer, 0, 0x20);
 			io_buffer[0] = DeviceID;
 			io_buffer[2] = 1; //resume device
-			s32 res = IOS_Ioctl(HIDHandle, ResumeDevice, io_buffer, 0x20, NULL, 0);
+			s32 res = IOS_Ioctl(devHandle, ResumeDevice, io_buffer, 0x20, NULL, 0);
 			if( res < 0 )
 				dbgprintf("ResumeDevice error=%d\r\n", res );
 
@@ -205,18 +331,11 @@ s32 HIDOpen( u32 LoaderRequest )
 			memset32(io_buffer, 0, 0x20);
 			io_buffer[0] = DeviceID;
 			io_buffer[2] = 0;
-			res = IOS_Ioctl(HIDHandle, GetDeviceParameters, io_buffer, 0x20, HIDHeap, length_heap);
+			res = IOS_Ioctl(devHandle, GetDeviceParameters, io_buffer, 0x20, HIDHeap, length_heap);
 			if( res < 0 )
 				dbgprintf("GetDeviceParameters error=%d\r\n", res );
 
-			//BootStatusError(8, 0);
-
-			// Offset from USBV5_GetDescriptors()
-			u32 Offset;
-			if (USB_HID)
-				Offset = 36; // HID
-			else
-				Offset = 20; // VEN
+			u32 Offset = descBase;
 
 			u32 DeviceDescLength    = *(vu8*)(HIDHeap+Offset);
 			Offset += (DeviceDescLength+3)&(~3);
@@ -226,26 +345,21 @@ s32 HIDOpen( u32 LoaderRequest )
 
 			u32 InterfaceDescLength = *(vu8*)(HIDHeap+Offset);
 
-			u32 bInterfaceClass = *(vu8*)(HIDHeap+Offset+5);
-			u32 bInterfaceSubClass = *(vu8*)(HIDHeap+Offset+6);
-			u32 bInterfaceProtocol = *(vu8*)(HIDHeap+Offset+7);
+			bInterfaceClass = *(vu8*)(HIDHeap+Offset+5);
+			bInterfaceSubClass = *(vu8*)(HIDHeap+Offset+6);
+			bInterfaceProtocol = *(vu8*)(HIDHeap+Offset+7);
 			dbgprintf("HID:bInterfaceClass:%02X\r\n", bInterfaceClass );
 			dbgprintf("HID:bInterfaceSubClass:%02X\r\n", bInterfaceSubClass );
 			dbgprintf("HID:bInterfaceProtocol:%02X\r\n", bInterfaceProtocol );
+
+			if (pass == 1 && bInterfaceClass == 0x08)
+				continue;
 
 			Offset += (InterfaceDescLength+3)&(~3);
 
 			u32 EndpointDescLengthO = *(vu8*)(HIDHeap+Offset);
 
-			u32 bEndpointAddress = *(vu8*)(HIDHeap+Offset+2);
-
-			bool isXBOX = (DeviceVID == 0x045e && DevicePID == 0x028e);
-			if (isXBOX && bEndpointAddress != 0x81)
-			{
-				// XBOX360: ignore irrelevant endpoints
-				dbgprintf("HID:bEndpointAddress:%02X skipped\r\n", bEndpointAddress );
-				continue;
-			}
+			bEndpointAddress = *(vu8*)(HIDHeap+Offset+2);
 
 			if( (bEndpointAddress & 0xF0) != 0x80 )
 			{
@@ -254,6 +368,16 @@ s32 HIDOpen( u32 LoaderRequest )
 			}
 			bEndpointAddress = *(vu8*)(HIDHeap+Offset+2);
 			wMaxPacketSize   = *(vu16*)(HIDHeap+Offset+4);
+
+			if (isXBOX && bEndpointAddress != 0x81)
+			{
+				dbgprintf("HID:bEndpointAddress:%02X, using 0x81\r\n", bEndpointAddress );
+				bEndpointAddress = 0x81;
+				if (bEndpointAddressOut == 0)
+					bEndpointAddressOut = 1;
+				wMaxPacketSize = 20;
+			}
+			}
 
 			dbgprintf("HID:bEndpointAddress:%02X\r\n", bEndpointAddress );
 			dbgprintf("HID:wMaxPacketSize  :%u\r\n", wMaxPacketSize );
@@ -311,13 +435,20 @@ s32 HIDOpen( u32 LoaderRequest )
 				}
 				else if( isXBOX && bEndpointAddress == 0x81)
 				{
-					// NOTE: There are 4 endpoints_out, but only 0x81 is relevant
 					dbgprintf("HID:XBOX 360 Controller detected\r\n");
-					wMaxPacketSize = 20; // descriptor says 32
+					ControllerOnVen = 1;
+					wMaxPacketSize = 20;
 					MemPacketSize = wMaxPacketSize;
-					HIDXBOX360Init();
-					RumbleEnabled = 1;
-					HIDXBOX360SetRumble( 0, 0, 0, 0 );
+					if (bEndpointAddressOut == 0)
+						bEndpointAddressOut = 1;
+					if (do_usb)
+					{
+						HIDXBOX360Init();
+						RumbleEnabled = 1;
+						HIDXBOX360SetRumble( 0, 0, 0, 0 );
+					}
+					else
+						RumbleEnabled = 1;
 				}
 				else if( DeviceVID == 0x057e && DevicePID == 0x0337 )
 					HIDGCInit();
@@ -411,6 +542,11 @@ s32 HIDOpen( u32 LoaderRequest )
 						continue;
 					}
 					memcpy(HID_CTRL, c, sizeof(controller));
+					if (isXBOX)
+					{
+						invert_ly = 1;
+						invert_ry = 1;
+					}
 					for(i = 0; i < sizeof(DefRumble) / sizeof(rumble); ++i)
 					{
 						if(DefRumble[i].VID == DeviceVID && DefRumble[i].PID == DevicePID)
@@ -611,6 +747,14 @@ s32 HIDOpen( u32 LoaderRequest )
 					dbgprintf("HID:Config file for VID:%04X PID:%04X loaded\r\n", HID_CTRL->VID, HID_CTRL->PID );
 				}
 
+				if (isXBOX && bEndpointAddressOut == 0)
+					bEndpointAddressOut = 1;
+				if (isXBOX && do_usb)
+				{
+					XBOX360LedSet = 0;
+					HIDXBOX360SetLED(0);
+				}
+
 				if( HID_CTRL->Polltype == 0 )
 					MemPacketSize = 128;
 				else
@@ -660,21 +804,26 @@ s32 HIDOpen( u32 LoaderRequest )
 			}
 		}
 	}
+	}
 	free(io_buffer);
 	free(HIDHeap);
+	free(VenDevices);
 
 	hidread = 0;
 	if( !HIDControllerConnected )
 	{
 		dbgprintf("HID:No controller connected!\r\n");
 		ControllerID = 0;
+		ControllerOnVen = 0;
 	}
 	else //(re)start reading
 	{
 		memset32((void*)HID_STATUS, 0, 0x20);
 		write32(HID_STATUS, 1);
 		sync_after_write((void*)HID_STATUS, 0x20);
-		if(HID_CTRL->Polltype)
+		if(ControllerOnVen)
+			HIDInterruptBulkMessage(Packet, wMaxPacketSize, bEndpointAddressController, hidqueue, hidreadcontrollermsg);
+		else if(HID_CTRL->Polltype)
 			HIDInterruptMessage(0, Packet, wMaxPacketSize, bEndpointAddressController, hidqueue, hidreadcontrollermsg);
 		else
 		{
@@ -699,8 +848,13 @@ s32 HIDOpen( u32 LoaderRequest )
 
 void HIDClose()
 {
-	IOS_Close(HIDHandle);
+	if (HIDHandle >= 0)
+		IOS_Close(HIDHandle);
 	HIDHandle = -1;
+	if (VENHandleOwned && VENHandle >= 0)
+		IOS_Close(VENHandle);
+	VENHandle = -1;
+	VENHandleOwned = 0;
 }
 
 static u32 HIDAlarm()
@@ -750,9 +904,10 @@ static s32 HIDControlMessage(u32 isKBreq, u8 *Data, u32 Length, u32 RequestType,
 	msg->vec[1].data = Data;
 	msg->vec[1].len = Length;
 
+	s32 fd = isKBreq ? HIDHandle : HIDIoctlHandle();
 	if(asyncmsg != NULL)
-		return IOS_IoctlvAsync(HIDHandle, ControlMessage, 2-request_dir, request_dir, msg->vec, asyncqueue, asyncmsg);
-	return IOS_Ioctlv(HIDHandle, ControlMessage, 2-request_dir, request_dir, msg->vec);
+		return IOS_IoctlvAsync(fd, ControlMessage, 2-request_dir, request_dir, msg->vec, asyncqueue, asyncmsg);
+	return IOS_Ioctlv(fd, ControlMessage, 2-request_dir, request_dir, msg->vec);
 }
 
 static s32 HIDInterruptMessage(u32 isKBreq, u8 *Data, u32 Length, u32 Endpoint, s32 asyncqueue, struct ipcmessage *asyncmsg)
@@ -801,8 +956,8 @@ static s32 HIDInterruptBulkMessage(u8 *Data, u32 Length, u32 Endpoint, s32 async
 	msg->vec[1].len = Length;
 
 	if(asyncmsg != NULL)
-		return IOS_IoctlvAsync(HIDHandle, InterruptMessage, 2-endpoint_dir, endpoint_dir, msg->vec, asyncqueue, asyncmsg);
-	return IOS_Ioctlv(HIDHandle, InterruptMessage, 2-endpoint_dir, endpoint_dir, msg->vec);
+		return IOS_IoctlvAsync(VENHandle >= 0 ? VENHandle : HIDHandle, InterruptMessage, 2-endpoint_dir, endpoint_dir, msg->vec, asyncqueue, asyncmsg);
+	return IOS_Ioctlv(VENHandle >= 0 ? VENHandle : HIDHandle, InterruptMessage, 2-endpoint_dir, endpoint_dir, msg->vec);
 }
 
 void HIDGCInit()
@@ -847,13 +1002,18 @@ void HIDPS3SetLED( u8 led )
 	if( ret < 0 ) 
 		dbgprintf("ES:IOS_Ioctl():%d\r\n", ret );
 }
+static u8 xbox_out_buf[32] ALIGNED(32);
+
 void HIDXBOX360SetLED(u8 led)
 {
 	if (bEndpointAddressOut == 0)
 		return;
 
-	u8 xbox_led_pattern[] = {0x01, 0x03, 0x06 + led};
-	s32 ret = HIDInterruptBulkMessage(xbox_led_pattern, sizeof(xbox_led_pattern), bEndpointAddressOut, 0, NULL);
+	memset32(xbox_out_buf, 0, 32);
+	xbox_out_buf[0] = 0x01;
+	xbox_out_buf[1] = 0x03;
+	xbox_out_buf[2] = 0x06 + led;
+	s32 ret = HIDInterruptBulkMessage(xbox_out_buf, 3, bEndpointAddressOut, 0, NULL);
 	if (ret < 0)
 		dbgprintf("ES:HIDXBOX360SetLED IOS_Ioctl():%d\r\n", ret);
 }
@@ -873,8 +1033,12 @@ void HIDXBOX360SetRumble(u8 duration_right, u8 power_right, u8 duration_left, u8
 	if (bEndpointAddressOut == 0)
 		return;
 
-	u8 xbox_rumble_pattern[] = { 0x00, 0x08, 0x00, power_left, power_right, 0x00, 0x00, 0x00 };
-	s32 ret = HIDInterruptBulkMessage(xbox_rumble_pattern, sizeof(xbox_rumble_pattern), bEndpointAddressOut, 0, NULL);
+	memset32(xbox_out_buf, 0, 32);
+	xbox_out_buf[0] = 0x00;
+	xbox_out_buf[1] = 0x08;
+	xbox_out_buf[3] = power_left;
+	xbox_out_buf[4] = power_right;
+	s32 ret = HIDInterruptBulkMessage(xbox_out_buf, 8, bEndpointAddressOut, 0, NULL);
 	if (ret < 0)
 		dbgprintf("ES:HIDXBOX360SetRumble IOS_Ioctl():%d\r\n", ret);
 }
@@ -957,6 +1121,7 @@ void HIDXBOX360Read()
 
 	memcpy(HID_Packet, Packet, wMaxPacketSize);
 	sync_after_write(HID_Packet, wMaxPacketSize);
+
 	HIDInterruptBulkMessage(Packet, wMaxPacketSize, bEndpointAddressController, hidqueue, hidreadcontrollermsg);
 }
 
@@ -1221,7 +1386,8 @@ void HIDUpdateRegisters(u32 LoaderRequest)
 				hidchange = 0;
 				hidwaittimer = 0;
 				//If you dont do that it wont update anymore
-				IOS_IoctlAsync(HIDHandle, AttachFinish, NULL, 0, NULL, 0, hidqueue, hidattachmsg);
+				if (HIDHandle >= 0)
+					IOS_IoctlAsync(HIDHandle, AttachFinish, NULL, 0, NULL, 0, hidqueue, hidattachmsg);
 			}
 		}
 		if(hidattach == 1)
@@ -1230,7 +1396,8 @@ void HIDUpdateRegisters(u32 LoaderRequest)
 			hidattached = 1;
 			HIDOpen(LoaderRequest);
 			memset32(AttachedDevices, 0, sizeof(usb_device_entry)*32);
-			IOS_IoctlAsync(HIDHandle, GetDeviceChange, NULL, 0, AttachedDevices, 0x180, hidqueue, hidchangemsg);
+			if (HIDHandle >= 0)
+				IOS_IoctlAsync(HIDHandle, GetDeviceChange, NULL, 0, AttachedDevices, 0x180, hidqueue, hidchangemsg);
 		}
 		if(hidattached)
 		{

@@ -8,6 +8,7 @@
 
 s32 USB_OGC_Initialize();
 s32 USB_OGC_Deinitialize();
+s32 USB_OGC_VenIsReady(void);
 
 s32 USB_OGC_OpenDevice(s32 device_id,u16 vid,u16 pid,s32 *fd);
 s32 USB_OGC_CloseDevice(s32 *fd);

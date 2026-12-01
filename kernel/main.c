@@ -163,6 +163,8 @@ int _main( int argc, char *argv[] )
 		Shutdown();
 	}
 
+	HIDRebindVen();
+
 	//Verification if we can read from disc
 	if(memcmp(ConfigGetGamePath(), "di", 3) == 0)
 	{
@@ -182,6 +184,8 @@ int _main( int argc, char *argv[] )
 		mdelay(4000);
 		Shutdown();
 	}
+
+	HIDStartXbox360();
 	
 	BootStatus(4, 0, 0);
 

@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="ISO-8859-1" standalone="yes"?>
 <app version="1">
-	<name>Nintendont-XBOX360</name>
+	<name>Nintendont-XBOX360-HDD</name>
 	<coder>FIX94, crediar, REHvolution</coder>
-	<version>6.490</version>
-	<release_date>2022-03-07</release_date>
+	<version>6.490-HDD</version>
+	<release_date>2026-08-26</release_date>
 	<short_description>Gamecube Loader</short_description>
-	<long_description>This version supports the XBOX360 controller (wired) and "NEW2in1" 3rd party WiiMote + Nunchuk.
+	<long_description>Wired Xbox 360 pad plus USB HDD (FAT32) at the same time. Also supports "NEW2in1" 3rd party WiiMote + Nunchuk.
 Nintendont allows you to run GameCube games on a Wii or Wii U from an SD or HDD device.</long_description>
 	<no_ios_reload/>
 	<ahb_access/>

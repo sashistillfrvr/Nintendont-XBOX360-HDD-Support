@@ -98,6 +98,8 @@ typedef struct {
 } req_args; // 32 bytes
 
 void HIDInit();
+void HIDRebindVen();
+void HIDStartXbox360();
 s32 HIDOpen();
 void HIDClose();
 void HIDUpdateRegisters(u32 LoaderRequest);

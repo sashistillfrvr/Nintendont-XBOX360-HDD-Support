@@ -922,6 +922,9 @@ static bool __usbstorage_IsInserted(void)
 		if (vid == 0x0b95 && pid == 0x7720) // USB LAN
 			continue;
 
+		if (vid == 0x045e && pid == 0x028e) // wired Xbox 360 pad, not a disk
+			continue;
+
 		if (USBStorageOGC_Open(&__usbfd, buffer[i].device_id, vid, pid) < 0)
 			continue;
 

@@ -648,6 +648,11 @@ mem_error:
 	return IPC_ENOMEM;
 }
 
+s32 USB_OGC_VenIsReady(void)
+{
+	return (ven_host != NULL && ven_host->fd >= 0);
+}
+
 s32 USB_OGC_Deinitialize()
 {
 	if (hid_host) {

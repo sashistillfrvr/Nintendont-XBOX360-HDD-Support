@@ -1190,6 +1190,9 @@ int main(int argc, char **argv)
 		}
 	}
 
+	// Claim the Xbox 360 pad while /dev/usb/ven is still ours.
+	HIDSetupXbox360();
+
 	//sync changes
 	CloseDevices();
 

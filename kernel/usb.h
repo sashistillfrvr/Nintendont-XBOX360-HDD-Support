@@ -157,4 +157,6 @@ s32 USB_WriteCtrlMsg(s32 fd,u8 bmRequestType,u8 bmRequest,u16 wValue,u16 wIndex,
 
 s32 USB_ClearHalt(s32 fd, u8 endpointAddress);
 
+s32 USB_GetVenFd(void);
+
 #endif

@@ -125,6 +125,11 @@ s32 USB_Initialize()
 	return IPC_OK;
 }
 
+s32 USB_GetVenFd(void)
+{
+	return ven_fd;
+}
+
 s32 USB_Deinitialize()
 {
 	if (ven_fd >= 0) {

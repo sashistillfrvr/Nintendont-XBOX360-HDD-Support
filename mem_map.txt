@@ -71,6 +71,10 @@ MEM2
 0x932C0000-0x932C0482=conf_pads
 0x932C0490-0x932C0494=IRSensitivity
 0x932C0494-0x932C0498=SensorBarPosition
+0x932C1000=usb mass storage handoff
+0x932C2000-0x932C2180=ven device list (xbox 360)
+0x932C2180=ven device list generation
+0x932C2200=xbox 360 pad handoff (device id, endpoints)
 0x932F0000-0x932F008F=BTPad
 
 Hardware Registers
